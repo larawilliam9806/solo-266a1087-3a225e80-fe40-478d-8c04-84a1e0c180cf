@@ -10,6 +10,7 @@
     plan: null,
     planKey: null,
     runRecord: null,
+    inventory: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -42,6 +43,127 @@
   };
   const fmtInt = (n) => (n == null ? "—" : Number(n).toLocaleString("en-US"));
 
+  function inventoryVolume(volumeId) {
+    const inv = state.inventory;
+    if (!inv || !Array.isArray(inv.volumes)) return null;
+    return inv.volumes.find((v) => v.volume_id === volumeId) || null;
+  }
+
+  // Before any scan the page keeps the original manifest/catalog behaviour
+  // unless the manifest itself is the returned-tapes inventory layout, in
+  // which case a scan is mandatory before recovery.
+  function inventoryActive() {
+    return !!(state.inventory && state.inventory.ever_scanned);
+  }
+
+  function inventoryRequiresScan() {
+    return !!(
+      state.inventory &&
+      state.inventory.inventory_manifest &&
+      !state.inventory.ever_scanned
+    );
+  }
+
+  function volumeRecoverable(volumeId) {
+    if (!state.inventory) return true;
+    if (inventoryRequiresScan()) return false;
+    if (!state.inventory.ever_scanned) return true;
+    const v = inventoryVolume(volumeId);
+    return !!v && v.state === "ready";
+  }
+
+  function inventoryBlockReason(volumeId) {
+    if (inventoryRequiresScan()) {
+      return "这是贴反/重复盘点样例，请先在顶部“磁带盘点”点击“开始全盘盘点”认卷，再选择文件";
+    }
+    const v = inventoryVolume(volumeId);
+    if (!v) return "该原卷尚未盘点认卷";
+    if (v.state === "duplicate") {
+      return "原卷 " + volumeId + " 在 " + (v.boxes || []).join("、") +
+        " 重复出现，暂不开放恢复，请先重新贴标并重查";
+    }
+    if (v.state === "box_rescan") return "对应盒的盘点结论已失效，请重新盘点该盒";
+    if (v.state === "unmapped") return "原卷 " + volumeId + " 尚未在盘点中唯一认到，请先盘点";
+    return "该卷当前不可恢复";
+  }
+
+  function applyInventoryToCards() {
+    document.querySelectorAll(".volume-card").forEach((card) => {
+      const volumeId = card.dataset.volume;
+      const note = card.querySelector("[data-inv-note]");
+      card.classList.remove("inv-ready", "inv-blocked", "inv-pending");
+      if (!note) return;
+      if (!inventoryActive() && !inventoryRequiresScan()) {
+        note.hidden = true;
+        note.textContent = "";
+        return;
+      }
+      if (inventoryRequiresScan()) {
+        note.hidden = false;
+        note.className = "inv-card-note inv-note-pending";
+        note.textContent = "⏳ 尚未盘点：请先在上方“磁带盘点”执行全盘盘点，" +
+          "按整卷 SHA-256 认出本卡原卷所在的实际盒后，再选择文件恢复。";
+        card.classList.add("inv-pending");
+        return;
+      }
+      const v = inventoryVolume(volumeId);
+      if (!v) {
+        note.hidden = false;
+        note.className = "inv-card-note inv-note-pending";
+        note.textContent = "盘点结果中没有原卷 " + volumeId + "。";
+        card.classList.add("inv-pending");
+        return;
+      }
+      if (v.state === "ready") {
+        note.hidden = false;
+        note.className = "inv-card-note inv-note-ok";
+        note.innerHTML = "✅ 已认卷：从实际盒 <span class=\"mono\">" +
+          escapeHtml(v.box_id) + "</span> 恢复（文件标识仍为 " +
+          escapeHtml(volumeId) + "）。";
+        card.classList.add("inv-ready");
+      } else if (v.state === "duplicate") {
+        note.hidden = false;
+        note.className = "inv-card-note inv-note-bad";
+        note.innerHTML = "⛔ 重复卷：原卷 " + escapeHtml(volumeId) + " 同时在盒 " +
+          (v.boxes || []).map((b) => '<span class="mono">' + escapeHtml(b) + "</span>").join("、") +
+          " 中认出，暂不开放该卷恢复；请重新贴标后重查相关盒。";
+        card.classList.add("inv-blocked");
+      } else if (v.state === "box_rescan") {
+        note.hidden = false;
+        note.className = "inv-card-note inv-note-bad";
+        note.textContent = "⚠ 盒内已换或扫描中换盒，旧结论作废：请在上方盘点表重查相关盒。";
+        card.classList.add("inv-blocked");
+      } else {
+        note.hidden = false;
+        note.className = "inv-card-note inv-note-pending";
+        note.textContent = "⏳ 尚未在盘点中唯一认到原卷 " + volumeId +
+          "，请先执行盘点；其他已认卷照常可恢复。";
+        card.classList.add("inv-pending");
+      }
+    });
+  }
+
+  function pruneQueueForInventory() {
+    if (!inventoryActive()) return false;
+    const before = state.queue.length;
+    state.queue = state.queue.filter((id) => {
+      const file = FILES.get(id);
+      return !!file && volumeRecoverable(file.volume_id);
+    });
+    return state.queue.length !== before;
+  }
+
+  document.addEventListener("inventory:snapshot", (event) => {
+    state.inventory = event.detail || null;
+    applyInventoryToCards();
+    const pruned = pruneQueueForInventory();
+    renderQueue();
+    if (pruned) {
+      selectionError.textContent =
+        "盘点结果变化：重复、未知或需重查的卷已从交付队列移除，请重新选择可恢复的文件。";
+    }
+  });
+
   function escapeHtml(value) {
     return String(value)
       .replace(/&/g, "&amp;")
@@ -56,11 +178,13 @@
     state.queue.forEach((id, index) => {
       const file = FILES.get(id);
       if (!file) return;
+      const invVolume = inventoryVolume(file.volume_id);
+      const boxText = invVolume && invVolume.box_id ? " · 盒 " + invVolume.box_id : "";
       const li = document.createElement("li");
       li.innerHTML =
         '<span class="ord">' + (index + 1) + "</span>" +
         '<span class="q-main"><span class="q-name">' + escapeHtml(file.name) + "</span>" +
-        '<span class="q-meta">' + escapeHtml(file.volume_label) + " · " + fmtBytes(file.size) + " · 偏移 " + fmtInt(file.offset) + " B</span></span>" +
+        '<span class="q-meta">' + escapeHtml(file.volume_label) + boxText + " · " + fmtBytes(file.size) + " · 偏移 " + fmtInt(file.offset) + " B</span></span>" +
         '<span class="q-tools">' +
         '<button type="button" data-act="up" data-idx="' + index + '" title="上移">↑</button>' +
         '<button type="button" data-act="down" data-idx="' + index + '" title="下移">↓</button>' +
@@ -72,12 +196,16 @@
     queueEmptyEl.classList.toggle("hidden", state.queue.length > 0);
     document.querySelectorAll(".file-row").forEach((row) => {
       const id = row.dataset.fileId;
+      const file = FILES.get(id);
       const selected = state.queue.includes(id);
+      const recoverable = file ? volumeRecoverable(file.volume_id) : true;
       row.classList.toggle("selected", selected);
+      row.classList.toggle("inv-locked", !recoverable);
       const btn = row.querySelector(".add-btn");
       if (btn) {
-        btn.disabled = selected || state.queue.length >= MAX_SELECTION;
-        btn.textContent = selected ? "已加入" : "加入";
+        btn.disabled = selected || state.queue.length >= MAX_SELECTION || !recoverable;
+        btn.textContent = selected ? "已加入" : (!recoverable ? "不可恢复" : "加入");
+        btn.title = recoverable ? "" : inventoryBlockReason(file.volume_id);
       }
     });
     refreshFaultOptions();
@@ -86,6 +214,11 @@
 
   function addFile(id) {
     if (state.queue.includes(id)) return;
+    const file = FILES.get(id);
+    if (file && !volumeRecoverable(file.volume_id)) {
+      selectionError.textContent = inventoryBlockReason(file.volume_id);
+      return;
+    }
     if (state.queue.length >= MAX_SELECTION) {
       selectionError.textContent = "最多只能选择 " + MAX_SELECTION + " 个文件。";
       return;
@@ -238,6 +371,10 @@
 
     html += '<div class="plan-flow">';
     plan.sessions.forEach((session) => {
+      const invVolume = inventoryVolume(session.volume_id);
+      const boxHtml = invVolume && invVolume.box_id
+        ? ' · 实际盒 <span class="inv-box-id">' + escapeHtml(invVolume.box_id) + "</span>"
+        : "";
       const reads = session.reads.map((read) => {
         return "<li>读取 <span class=\"read-name\">" + escapeHtml(read.name) + "</span>" +
           " <span class=\"sub-line\">偏移 " + fmtInt(read.offset) + " B，前移 " + fmtInt(read.seek_bytes) +
@@ -249,7 +386,7 @@
       }).join("");
       html += '<article class="session"><div class="session-head"><span>第 <strong>' + session.mount_no +
         '</strong> 次挂载 · ' + escapeHtml(session.volume_label) + "</span>" +
-        '<span class="kv">' + escapeHtml(session.volume_id) + " · 结束位置 " + fmtInt(session.end_position) + " B</span></div>" +
+        '<span class="kv">' + escapeHtml(session.volume_id) + boxHtml + " · 结束位置 " + fmtInt(session.end_position) + " B</span></div>" +
         "<ol>" + reads + deliveries + "</ol></article>";
     });
     html += "</div>";
@@ -370,6 +507,12 @@
       });
       if (!ok) {
         runError.textContent = formatApiError(data);
+        if (data && ["box_swapped", "volume_duplicate", "box_rescan_required",
+          "volume_not_inventory", "inventory_required", "box_unreadable", "box_missing"].includes(data.reason)) {
+          // The server invalidated the affected box conclusion; refresh the
+          // inventory table and the volume cards instead of trusting the old view.
+          document.dispatchEvent(new CustomEvent("tape:inventory-refresh"));
+        }
         return;
       }
       state.runRecord = data;
@@ -416,8 +559,10 @@
         deliver: "交付", abort: "中断",
       };
       let detail = "";
-      if (step.type === "mount") detail = escapeHtml(step.volume_label || step.volume_id) + " · 从卷首开始";
-      else if (step.type === "unmount") detail = escapeHtml(step.volume_id || "") + " · 停在偏移 " + fmtInt(step.position) + " B";
+      if (step.type === "mount") detail = escapeHtml(step.volume_label || step.volume_id) +
+        (step.box_id ? " · 盒 " + escapeHtml(step.box_id) : "") + " · 从卷首开始";
+      else if (step.type === "unmount") detail = escapeHtml(step.volume_id || "") +
+        (step.box_id ? " · 盒 " + escapeHtml(step.box_id) : "") + " · 停在偏移 " + fmtInt(step.position) + " B";
       else if (step.type === "read_start") detail = escapeHtml(step.name) + " · 偏移 " + fmtInt(step.from) + " B · " + fmtBytes(step.size);
       else if (step.type === "read_done") detail = escapeHtml(step.name) + " · 已完整读入暂存";
       else if (step.type === "deliver") detail = escapeHtml(step.name) + " · 按序交付并释放暂存";

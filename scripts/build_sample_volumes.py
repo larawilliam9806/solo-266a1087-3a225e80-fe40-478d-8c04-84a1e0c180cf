@@ -13,7 +13,9 @@ import argparse
 import hashlib
 import io
 import json
+import shutil
 import tarfile
+import tempfile
 from pathlib import Path
 
 MTIME = 1_700_000_000
@@ -199,6 +201,72 @@ def build_volumes(dest: Path, volumes=SAMPLE_VOLUMES, *, quiet: bool = False) ->
     return manifest
 
 
+def _build_unknown_tar(tar_path: Path) -> None:
+    """Build a deterministic foreign TAR that matches no manifest volume."""
+    spec = {"name": "unknown/field-notes.bin", "size": 8_192}
+    data = _payload(spec["name"], spec["size"])
+    with tarfile.open(tar_path, "w", format=tarfile.USTAR_FORMAT) as tar:
+        tar.addfile(_tar_info(spec["name"], len(data)), io.BytesIO(data))
+
+
+# Box file name (the sticker / box number) -> canonical volume whose bytes are
+# actually inside that box.  The first two rows are the swapped-label pair;
+# tape-d is a second copy of tape-c (duplicate); tape-x is an unknown box.
+INVENTORY_BOX_LAYOUT = [
+    ("tape-a.tar", "tape-b.tar", "贴反：盒号 tape-a 内实际是 B 卷"),
+    ("tape-b.tar", "tape-a.tar", "贴反：盒号 tape-b 内实际是 A 卷"),
+    ("tape-c.tar", "tape-c.tar", "标签与内容一致：C 卷"),
+    ("tape-d.tar", "tape-c.tar", "重复：tape-d 盒内也是 C 卷"),
+]
+
+
+def build_inventory_scenario(dest: Path, *, quiet: bool = False) -> dict:
+    """Build the returned-tapes inventory sample layout.
+
+    The canonical three volumes are built into a temporary directory exactly
+    like :func:`build_volumes`, then their byte-identical TARs are placed
+    under box-number file names that deliberately disagree with the labels.
+    A foreign ``tape-x.tar`` is added as an unknown box.  The manifest copied
+    next to the boxes is the trusted original registry with
+    ``inventory_mode: true``.
+    """
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="canonical-tapes-") as tmp:
+        canonical_dir = Path(tmp)
+        manifest = build_volumes(canonical_dir, quiet=True)
+        for box_name, source_name, _note in INVENTORY_BOX_LAYOUT:
+            shutil.copyfile(canonical_dir / source_name, dest / box_name)
+        _build_unknown_tar(dest / "tape-x.tar")
+
+    manifest["inventory_mode"] = True
+    manifest["inventory_scenario"] = {
+        "description": "磁带送回后盒号贴反 / 重复的盘点演练样例",
+        "boxes": [
+            {"box_id": box_name, "contains": source_name, "note": note}
+            for box_name, source_name, note in INVENTORY_BOX_LAYOUT
+        ]
+        + [
+            {
+                "box_id": "tape-x.tar",
+                "contains": None,
+                "note": "未知盒：整卷哈希不在原清单中",
+            }
+        ],
+    }
+    manifest_path = dest / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    if not quiet:
+        print(f"built inventory scenario in {dest}")
+        for box_name, source_name, note in INVENTORY_BOX_LAYOUT:
+            print(f"  box {box_name:<12} <- {source_name:<12} {note}")
+        print("  box tape-x.tar   <- <foreign>       未知盒：哈希不在原清单")
+        print(f"  manifest (inventory_mode=true): {manifest_path}")
+    return manifest
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -207,8 +275,21 @@ def main() -> None:
         default=str(Path(__file__).resolve().parent.parent / "volumes"),
         help="directory for the generated TAR volumes (default: ./volumes)",
     )
+    parser.add_argument(
+        "--scenario",
+        choices=("canonical", "inventory"),
+        default="canonical",
+        help=(
+            "canonical: three correctly named volumes matching the manifest "
+            "(default, used by the test fixtures); inventory: box-number files "
+            "with swapped labels, a duplicate volume and an unknown box."
+        ),
+    )
     args = parser.parse_args()
-    build_volumes(Path(args.dest))
+    if args.scenario == "inventory":
+        build_inventory_scenario(Path(args.dest))
+    else:
+        build_volumes(Path(args.dest))
 
 
 if __name__ == "__main__":

@@ -19,10 +19,50 @@
   </header>
 
   <main>
+    <section class="panel inventory-panel" id="inventory-panel" aria-labelledby="inventory-title">
+      <div class="panel-head">
+        <h2 id="inventory-title">1 · 磁带盘点：盒号对照原卷</h2>
+        <div class="hint">盒号取 TAR 文件名；逐盒读取实际内容计算整卷 SHA-256，对照原清单认卷。贴反、未知、重复的盒会单独标出。</div>
+      </div>
+
+      <div class="inventory-toolbar">
+        <button type="button" id="inventory-scan-all" class="primary">开始全盘盘点</button>
+        <button type="button" id="inventory-refresh" class="ghost">刷新盘点结果</button>
+        <span id="inventory-summary" class="inventory-summary" aria-live="polite"></span>
+      </div>
+      <div id="inventory-alerts" class="inventory-alerts" role="alert"></div>
+
+      <div class="table-wrap">
+        <table class="inventory-table">
+          <thead>
+            <tr>
+              <th>盒号（TAR 文件名）</th>
+              <th>实际内容整卷 SHA-256</th>
+              <th>认出的原卷号</th>
+              <th>状态</th>
+              <th>盘点时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="inventory-rows">
+            <tr><td colspan="6" class="empty">尚未读取盘点结果…</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="inventory-legend hint">
+        <span class="badge inv-ok">认卷一致</span> 哈希与原清单某卷完全相同；
+        <span class="badge inv-mismatch">贴反</span> 盒号与认出的原卷号不一致；
+        <span class="badge inv-dup">重复</span> 同一原卷出现在多个盒，该卷暂不开放恢复；
+        <span class="badge inv-unknown">未知</span> 哈希不在原清单；
+        <span class="badge inv-rescan">需重查</span> 扫描中或受理时发现换盒，旧结论已作废。
+        盘点结果在本进程内保留；替换 TAR 后请重查对应盒。
+      </p>
+    </section>
+
     <section class="panel" id="selection-panel">
       <div class="panel-head">
-        <h2>1 · 选择文件并排定交付顺序</h2>
-        <div class="hint">最多 {{ max_selection }} 个；点击“加入”按顺序排队，也可用上下箭头调整。</div>
+        <h2>2 · 选择文件并排定交付顺序</h2>
+        <div class="hint">最多 {{ max_selection }} 个；点击“加入”按顺序排队，也可用上下箭头调整。文件沿用原卷标识，从盘点确认的实际盒读取。</div>
       </div>
       <div class="selection-layout">
         <div class="volume-column">
@@ -32,6 +72,7 @@
               <h3>{{ volume.label }}</h3>
               <span class="volume-meta">{{ volume.files|length }} 个文件 · {{ '%.1f'|format(volume.tar_size / 1024) }} KiB TAR</span>
               <p class="volume-desc">{{ volume.description }}</p>
+              <div class="inv-card-note" data-inv-note hidden></div>
             </header>
             <ul class="file-list">
               {% for file in volume.files %}
@@ -80,12 +121,12 @@
 
     <section class="panel hidden" id="plan-panel">
       <div class="panel-head">
-        <h2>2 · 恢复方案</h2>
+        <h2>3 · 恢复方案</h2>
         <div class="hint" id="plan-summary"></div>
       </div>
       <div id="plan-body"></div>
       <div class="run-options">
-        <h3>3 · 执行到样例卷</h3>
+        <h3>4 · 执行到样例卷</h3>
         <label class="checkbox">
           <input type="checkbox" id="fault-enabled">
           <span>模拟读到一半出错（在本轮某次读取中途中断，之后只开放已交付文件）</span>
@@ -106,7 +147,7 @@
 
     <section class="panel hidden" id="result-panel">
       <div class="panel-head">
-        <h2>4 · 执行结果</h2>
+        <h2>5 · 执行结果</h2>
         <div class="hint" id="result-summary"></div>
       </div>
       <div id="result-body"></div>
@@ -123,7 +164,9 @@
       "files": files,
       "maxSelection": max_selection,
     } | tojson }};
+    window.INVENTORY_DATA = {{ inventory | tojson }};
   </script>
   <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <script src="{{ url_for('static', filename='inventory.js') }}"></script>
 </body>
 </html>

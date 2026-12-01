@@ -74,6 +74,7 @@ class Catalog:
     volumes: tuple[CatalogVolume, ...]
     files_by_id: dict[str, CatalogFile]
     volumes_by_id: dict[str, CatalogVolume]
+    inventory_mode: bool = False
 
     def ordered_file_ids(self) -> list[str]:
         return [item.file_id for volume in self.volumes for item in volume.files]
@@ -96,6 +97,16 @@ class Catalog:
         ):
             raise CatalogError("样例卷清单结构无效：缺少 volumes 数组。")
 
+        # Inventory mode (format used by the returned-tapes scenario): the
+        # manifest is the trusted *original* volume registry.  Each record's
+        # ``tar_file`` is the box number (the sticker file name) which may have
+        # been swapped onto another tape; the real box contents are identified
+        # by whole-volume SHA-256 in ``app.inventory``.  The canonical
+        # ``tar_sha256`` / ``tar_size`` from the manifest are therefore used as
+        # the trusted reference instead of hashing the (possibly mislabeled)
+        # file sitting at that name.
+        inventory_mode = bool(manifest.get("inventory_mode", False))
+
         volumes: list[CatalogVolume] = []
         files_by_id: dict[str, CatalogFile] = {}
         volumes_by_id: dict[str, CatalogVolume] = {}
@@ -105,17 +116,31 @@ class Catalog:
             volume_id = str(raw_volume.get("volume_id", "")).strip()
             if not volume_id or volume_id in volumes_by_id:
                 raise CatalogError(f"清单中存在空或重复的卷标识：{volume_id!r}")
-            tar_path = (root / str(raw_volume.get("tar_file", ""))).resolve()
-            if not _is_within(root.resolve(), tar_path):
+            tar_name = str(raw_volume.get("tar_file", ""))
+            tar_path = (root / tar_name).resolve() if tar_name else None
+            if tar_path is not None and not _is_within(root.resolve(), tar_path):
                 raise CatalogError(f"卷 {volume_id} 的 TAR 路径越界。")
-            if not tar_path.is_file():
-                raise CatalogError(f"卷 {volume_id} 的 TAR 文件不存在：{tar_path}")
 
-            tar_size = tar_path.stat().st_size
-            tar_sha = _sha256_file(tar_path)
             expected_sha = str(raw_volume.get("tar_sha256", ""))
-            if expected_sha and tar_sha != expected_sha:
-                raise CatalogError(f"卷 {volume_id} 的 TAR 校验和不匹配，文件可能已损坏。")
+            if inventory_mode:
+                if not expected_sha or len(expected_sha) != 64:
+                    raise CatalogError(f"原卷 {volume_id} 的清单缺少有效的 tar_sha256。")
+                if tar_path is None:
+                    raise CatalogError(f"原卷 {volume_id} 缺少盒号（tar_file）记录。")
+                try:
+                    tar_size = int(raw_volume.get("tar_size", 0))
+                except (TypeError, ValueError) as exc:
+                    raise CatalogError(f"原卷 {volume_id} 的 tar_size 无效：{exc}") from exc
+                # The box may currently hold a different volume; inventory owns
+                # identity verification, so the manifest digest is the reference.
+                tar_sha = expected_sha
+            else:
+                if tar_path is None or not tar_path.is_file():
+                    raise CatalogError(f"卷 {volume_id} 的 TAR 文件不存在：{tar_path}")
+                tar_size = tar_path.stat().st_size
+                tar_sha = _sha256_file(tar_path)
+                if expected_sha and tar_sha != expected_sha:
+                    raise CatalogError(f"卷 {volume_id} 的 TAR 校验和不匹配，文件可能已损坏。")
 
             raw_entries = raw_volume.get("files")
             if not isinstance(raw_entries, list) or not raw_entries:
@@ -180,6 +205,7 @@ class Catalog:
             volumes=tuple(volumes),
             files_by_id=files_by_id,
             volumes_by_id=volumes_by_id,
+            inventory_mode=inventory_mode,
         )
 
 

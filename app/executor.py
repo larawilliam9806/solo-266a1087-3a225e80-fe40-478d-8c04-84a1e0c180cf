@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 from .catalog import Catalog, CatalogFile, CatalogVolume
@@ -92,8 +93,15 @@ def execute_plan(
     chunk_size: int = 16 * 1024,
     run_id: str = "",
     progress: ProgressHook | None = None,
+    box_paths: dict[str, Path] | None = None,
+    box_ids: dict[str, str] | None = None,
 ) -> RunRecord:
-    """Execute a solver plan; returns a record even when a fault aborts it."""
+    """Execute a solver plan; returns a record even when a fault aborts it.
+
+    ``box_paths`` optionally overrides the manifest-declared TAR path for each
+    original volume with the physical box where inventory found it; ``box_ids``
+    annotates the mount/read steps with the box number (TAR file name).
+    """
     if plan["mounts"] > max_mounts:
         raise ExecutionError(
             f"计划需要 {plan['mounts']} 次挂载，超过上限 {max_mounts}。"
@@ -115,6 +123,8 @@ def execute_plan(
     steps: list[dict[str, Any]] = []
     mounts_used = 0
     mounted_volume_id: str | None = None
+    mounted_path: Path | None = None
+    mounted_box_id: str | None = None
     read_position = 0
 
     def emit(step: dict[str, Any]) -> None:
@@ -164,6 +174,8 @@ def execute_plan(
                 raise ExecutionError(f"计划引用了未知卷 {action['volume_id']}。")
             mounts_used += 1
             mounted_volume_id = volume.volume_id
+            mounted_path = (box_paths or {}).get(volume.volume_id, volume.tar_path)
+            mounted_box_id = (box_ids or {}).get(volume.volume_id) or mounted_path.name
             read_position = 0
             emit(
                 {
@@ -171,6 +183,7 @@ def execute_plan(
                     "mount_no": mounts_used,
                     "volume_id": volume.volume_id,
                     "volume_label": volume.label,
+                    "box_id": mounted_box_id,
                     "position": 0,
                 }
             )
@@ -182,10 +195,13 @@ def execute_plan(
                     "type": "unmount",
                     "mount_no": mounts_used,
                     "volume_id": mounted_volume_id,
+                    "box_id": mounted_box_id,
                     "position": read_position,
                 }
             )
             mounted_volume_id = None
+            mounted_path = None
+            mounted_box_id = None
             read_position = 0
         elif kind == "read":
             index = action["index"]
@@ -209,6 +225,7 @@ def execute_plan(
                     "id": item.file_id,
                     "name": item.name,
                     "volume_id": volume.volume_id,
+                    "box_id": mounted_box_id,
                     "from": item.offset,
                     "size": item.size,
                     "seek_bytes": item.offset - read_position,
@@ -216,7 +233,8 @@ def execute_plan(
                 }
             )
             data, fault = _read_file(
-                volume=volume,
+                path=mounted_path if mounted_path is not None else volume.tar_path,
+                volume_id=volume.volume_id,
                 item=item,
                 chunk_size=chunk_size,
                 fault_file_id=fault_file_id,
@@ -256,6 +274,7 @@ def execute_plan(
                     "id": item.file_id,
                     "name": item.name,
                     "volume_id": volume.volume_id,
+                    "box_id": mounted_box_id,
                     "size": item.size,
                     "position": read_position,
                 }
@@ -301,10 +320,13 @@ def execute_plan(
                 "type": "unmount",
                 "mount_no": mounts_used,
                 "volume_id": mounted_volume_id,
+                "box_id": mounted_box_id,
                 "position": read_position,
             }
         )
         mounted_volume_id = None
+        mounted_path = None
+        mounted_box_id = None
         read_position = 0
 
     if len(delivered_order) != len(selected):
@@ -328,7 +350,8 @@ def execute_plan(
 
 def _read_file(
     *,
-    volume: CatalogVolume,
+    path: Path,
+    volume_id: str,
     item: CatalogFile,
     chunk_size: int,
     fault_file_id: str | None,
@@ -347,7 +370,7 @@ def _read_file(
             )
 
     buffer = bytearray()
-    with volume.tar_path.open("rb") as handle:
+    with path.open("rb") as handle:
         handle.seek(item.offset)
         remaining = item.size
         while remaining > 0:
@@ -360,7 +383,7 @@ def _read_file(
             chunk = handle.read(want)
             if not chunk:
                 raise ExecutionError(
-                    f"卷 {volume.volume_id} 中 {item.name} 提前结束（期望 {item.size} 字节）。"
+                    f"卷 {volume_id} 中 {item.name} 提前结束（期望 {item.size} 字节）。"
                 )
             buffer.extend(chunk)
             remaining -= len(chunk)

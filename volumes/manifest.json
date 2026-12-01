@@ -88,5 +88,36 @@
         }
       ]
     }
-  ]
+  ],
+  "inventory_mode": true,
+  "inventory_scenario": {
+    "description": "磁带送回后盒号贴反 / 重复的盘点演练样例",
+    "boxes": [
+      {
+        "box_id": "tape-a.tar",
+        "contains": "tape-b.tar",
+        "note": "贴反：盒号 tape-a 内实际是 B 卷"
+      },
+      {
+        "box_id": "tape-b.tar",
+        "contains": "tape-a.tar",
+        "note": "贴反：盒号 tape-b 内实际是 A 卷"
+      },
+      {
+        "box_id": "tape-c.tar",
+        "contains": "tape-c.tar",
+        "note": "标签与内容一致：C 卷"
+      },
+      {
+        "box_id": "tape-d.tar",
+        "contains": "tape-c.tar",
+        "note": "重复：tape-d 盒内也是 C 卷"
+      },
+      {
+        "box_id": "tape-x.tar",
+        "contains": null,
+        "note": "未知盒：整卷哈希不在原清单中"
+      }
+    ]
+  }
 }

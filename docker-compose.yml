@@ -10,7 +10,10 @@ services:
     environment:
       VOLUMES_DIR: /app/volumes
     volumes:
-      # Optional: mount a different set of generated TAR tapes read-only.
+      # The shipped ./volumes is the inventory scenario (swapped labels + a
+      # duplicate + an unknown box).  The bind mount is read-only *inside* the
+      # container; replacing a TAR on the host (cp / scripts/simulate_box_swap.py)
+      # is visible immediately and simulates a box swap for the inventory checks.
       - ./volumes:/app/volumes:ro
     read_only: true
     tmpfs:

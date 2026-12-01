@@ -20,6 +20,13 @@ from flask import (
 
 from .catalog import CatalogError, CatalogFile, CatalogStore
 from .executor import ExecutionError, RunRecord, check_download_allowed, execute_plan
+from .inventory import (
+    BoxChangedDuringScan,
+    InventoryBlocked,
+    InventoryError,
+    InventoryRequestError,
+    InventoryStore,
+)
 from .solver import PlanError, PlanItem, solve
 
 MAX_SELECTION = 8
@@ -59,6 +66,7 @@ def create_app(*, volumes_dir: str | Path | None = None, testing: bool = False) 
     app.config["VOLUMES_DIR"] = str(root)
     app.extensions["catalog_store"] = CatalogStore(root)
     app.extensions["run_store"] = RunStore()
+    app.extensions["inventory_store"] = InventoryStore(root)
 
     @app.get("/")
     def index():
@@ -69,6 +77,7 @@ def create_app(*, volumes_dir: str | Path | None = None, testing: bool = False) 
                 render_template("error.html", title="样例卷不可用", message=str(exc)),
                 503,
             )
+        inventory = app.extensions["inventory_store"].snapshot(catalog).to_public()
         public_volumes = [volume.to_public() for volume in catalog.volumes]
         all_files = [item for volume in catalog.volumes for item in volume.files]
         return render_template(
@@ -79,6 +88,7 @@ def create_app(*, volumes_dir: str | Path | None = None, testing: bool = False) 
             volume_count=len(public_volumes),
             file_count=len(all_files),
             total_bytes=sum(item.size for item in all_files),
+            inventory=inventory,
         )
 
     @app.get("/api/volumes")
@@ -88,6 +98,77 @@ def create_app(*, volumes_dir: str | Path | None = None, testing: bool = False) 
         except CatalogError as exc:
             return jsonify({"error": str(exc)}), 503
         return jsonify({"volumes": [volume.to_public() for volume in catalog.volumes]})
+
+    @app.get("/api/inventory")
+    def api_inventory():
+        try:
+            catalog = app.extensions["catalog_store"].get()
+        except CatalogError as exc:
+            return jsonify({"error": str(exc)}), 503
+        snapshot = app.extensions["inventory_store"].snapshot(catalog)
+        return jsonify(snapshot.to_public())
+
+    @app.post("/api/inventory/scan")
+    def api_inventory_scan():
+        payload = request.get_json(silent=True)
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            return jsonify({"error": "请求体必须是 JSON 对象。"}), 400
+        try:
+            catalog = app.extensions["catalog_store"].get()
+        except CatalogError as exc:
+            return jsonify({"error": str(exc)}), 503
+        store = app.extensions["inventory_store"]
+        box_id = payload.get("box_id")
+
+        if box_id in (None, ""):
+            snapshot, scanned, alerts = store.scan_all(catalog)
+            response = snapshot.to_public()
+            response["scanned"] = scanned
+            response["alerts"] = alerts or response.get("alerts", [])
+            return jsonify(response)
+
+        try:
+            state = store.scan_box(catalog, str(box_id))
+        except BoxChangedDuringScan as exc:
+            snapshot = store.snapshot(catalog).to_public()
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "reason": exc.code,
+                        "box_id": exc.box_id,
+                        "rescan_boxes": list(exc.box_ids),
+                        "snapshot": snapshot,
+                    }
+                ),
+                409,
+            )
+        except InventoryRequestError as exc:
+            return jsonify({"error": str(exc), "reason": exc.code}), exc.http_status
+        except InventoryError as exc:
+            snapshot = store.snapshot(catalog).to_public()
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "reason": exc.code,
+                        "rescan_boxes": list(exc.box_ids),
+                        "snapshot": snapshot,
+                    }
+                ),
+                exc.http_status,
+            )
+        return jsonify(
+            {
+                "snapshot": store.snapshot(catalog).to_public(),
+                "scanned": [state.to_public()],
+                "alerts": [] if state.status != "unknown" else [
+                    f"盒 {state.box_id} 的整卷 SHA-256 不在原清单中，标记为未知盒。"
+                ],
+            }
+        )
 
     @app.post("/api/plan")
     def api_plan():
@@ -151,6 +232,13 @@ def create_app(*, volumes_dir: str | Path | None = None, testing: bool = False) 
             "selection": [item.to_public() for item in selected],
             "staging_limit": staging_limit,
             "max_mounts": max_mounts,
+        }
+        inventory_snapshot = app.extensions["inventory_store"].snapshot(catalog)
+        response["inventory_active"] = inventory_snapshot.ever_scanned
+        response["box_map"] = {
+            volume["volume_id"]: volume["box_id"]
+            for volume in inventory_snapshot.volumes
+            if volume["state"] == "ready" and volume.get("box_id")
         }
         if not result["feasible"]:
             response.update(
@@ -217,6 +305,28 @@ def create_app(*, volumes_dir: str | Path | None = None, testing: bool = False) 
             if item is None:
                 return jsonify({"error": f"未知文件：{file_id}"}), 400
             selected.append(item)
+
+        # Inventory acceptance happens before any plan work: every selected
+        # original volume must be uniquely recognized in a box whose current
+        # bytes still match the conclusion.  A swapped / duplicate / stale box
+        # is rejected with a re-scan prompt; the old conclusion is never used
+        # for mounting, and other boxes remain available.
+        try:
+            resolution = app.extensions["inventory_store"].resolve_execution(
+                catalog, [item.volume_id for item in selected]
+            )
+        except InventoryBlocked as exc:
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "reason": exc.code,
+                        "volume_id": exc.volume_id,
+                        "rescan_boxes": list(exc.box_ids),
+                    }
+                ),
+                409,
+            )
 
         errors: dict[str, str] = {}
         staging_limit = _parse_limit(
@@ -303,6 +413,8 @@ def create_app(*, volumes_dir: str | Path | None = None, testing: bool = False) 
                 fault_file_id=fault_file_id if fault_enabled else None,
                 fault_after_bytes=fault_after_bytes,
                 run_id=run_id,
+                box_paths=resolution.paths,
+                box_ids=resolution.box_ids,
             )
         except (ExecutionError, PlanError) as exc:
             return jsonify({"error": str(exc)}), 500
